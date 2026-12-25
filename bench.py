@@ -1,0 +1,127 @@
+# SPDX-License-Identifier: Apache-2.0
+import ctypes as c, os, pathlib, statistics, csv, random
+import torch
+P=c.c_void_p
+def check(rc):
+    if rc: raise RuntimeError(f"CUDA status {rc}")
+def compile_kernel():
+    torch.cuda.init()
+    torch.empty(1,device='cuda')
+    lib=pathlib.Path(torch.__file__).parent/'lib'
+    rtc=c.CDLL(str(next(f for f in lib.glob('nvrtc64_*.dll') if '.alt.' not in f.name)))
+    drv=c.CDLL('nvcuda.dll')
+    prog=P()
+    src=pathlib.Path(__file__).with_name('nucleus.cu').read_bytes()
+    check(rtc.nvrtcCreateProgram(c.byref(prog),src,b'nucleus.cu',0,None,None))
+    arch=''.join(map(str,torch.cuda.get_device_capability()))
+    opts=(c.c_char_p*1)(f'-arch=sm_{arch}'.encode())
+    rc=rtc.nvrtcCompileProgram(prog,1,opts)
+    size=c.c_size_t()
+    if rc:
+        rtc.nvrtcGetProgramLogSize(prog,c.byref(size))
+        log=c.create_string_buffer(size.value)
+        rtc.nvrtcGetProgramLog(prog,log)
+        raise RuntimeError(log.value)
+    check(rtc.nvrtcGetCUBINSize(prog,c.byref(size)))
+    code=c.create_string_buffer(size.value)
+    check(rtc.nvrtcGetCUBIN(prog,code))
+    check(rtc.nvrtcDestroyProgram(c.byref(prog)))
+    mod=P()
+    fn=P()
+    check(drv.cuModuleLoadData(c.byref(mod),code))
+    check(drv.cuModuleGetFunction(c.byref(fn),mod,b'nucleus'))
+    def run(x,p,dyadic=True):
+        assert x.dtype==torch.float32 and x.is_contiguous() and x.is_cuda and x.ndim==2
+        assert x.device.index==torch.cuda.current_device() and 0<p<=1 and min(x.shape)>0
+        y=torch.empty_like(x)
+        work=torch.empty_like(x) if dyadic else y
+        args=[P(v.data_ptr()) for v in (x,y,work)]+[c.c_int(x.size(1)),c.c_double(p),c.c_int(dyadic)]
+        ptrs=(P*6)(*(c.addressof(a) for a in args))
+        check(drv.cuLaunchKernel(fn,len(x),1,1,256,1,1,0,P(torch.cuda.current_stream().cuda_stream),ptrs,None))
+        return y
+    return run
+
+def sort_filter(x,p,ref=False):
+    if p==1: return x.clone()
+    v,i=x.sort(descending=True,stable=ref)
+    mass=v.double() if ref else v
+    cs=mass.cumsum(1)
+    drop=torch.nn.functional.pad(cs[:,:-1]>=p*cs[:,-1:],(1,0))
+    return torch.empty_like(v).scatter_(1,i,v.masked_fill(drop,0))
+
+def test(run):
+    rows=0
+    for n in [1,7,256,1025,32768,128256]:
+        z=torch.randn(16,n,device='cuda')
+        x=torch.cat([z.softmax(1),(6*z).softmax(1),torch.ones_like(z)/n,
+                     torch.randint(1,8,z.shape,device='cuda').float().div_(n*4)])
+        x[-16:]/=x[-16:].sum(1,keepdim=True)
+        if n==7:x[0]=torch.tensor([0,.25,.125,.5,.125,0,0],device='cuda')
+        for p in [.01,.5,.75,.9,.95,.999,1.]:
+            expected=sort_filter(x,p,True)
+            for mode in [True,False]:
+                y=run(x,p,mode)
+                if not torch.equal(y,expected):
+                    raise AssertionError((mode,n,p,(y!=expected).sum(1).tolist()))
+            rows+=len(x)
+    print('Matched FP64 stable reference per kernel:',rows)
+if __name__=='__main__':
+    print(torch.__version__,torch.cuda.get_device_name())
+    torch.manual_seed(42)
+    run=compile_kernel()
+    test(run)
+
+def measure(funcs):
+    graphs={}
+    times={k:[] for k in funcs}
+    for k,f in funcs.items():
+        for _ in range(4): f()
+        g=torch.cuda.CUDAGraph()
+        g.capture_begin()
+        out=f()
+        g.capture_end()
+        graphs[k]=(g,out)
+        for _ in range(5):g.replay()
+    for _ in range(9):
+        for k in random.sample(list(graphs),len(graphs)):
+            a,b=[torch.cuda.Event(enable_timing=True) for _ in range(2)]
+            a.record()
+            for j in range(20):graphs[k][0].replay()
+            b.record()
+            b.synchronize()
+            times[k].append(a.elapsed_time(b)*50)
+    return {k:round(statistics.median(v),2) for k,v in times.items()}
+
+def bench(run):
+    from transformers import TopPLogitsWarper
+    random.seed(42)
+    with open('timings.csv','w',newline='') as f:
+        writer=csv.writer(f)
+        writer.writerow(['batch','vocab','sigma','p','boundary_pct','dyadic_us','radix_us','sort_us','hf_logits_us','dyadic_logits_us','hf_mask_diffs','sort_mask_diffs'])
+        for n in [32768,128256]:
+            for m in [1,32,256]:
+                for sigma,p in [(1,.9),(4,.9),(4,.95)]:
+                    z=torch.randn(m,n,device='cuda')*sigma
+                    x=z.softmax(1)
+                    hf=TopPLogitsWarper(p)
+                    funcs={'dyadic':lambda:run(x,p),'radix':lambda:run(x,p,False),
+                           'sort':lambda:sort_filter(x,p),'hf':lambda:hf(None,z),
+                           'logits':lambda:z.masked_fill(run(z.softmax(1),p)==0,-torch.inf)}
+                    ref=sort_filter(x,p,True)
+                    for k in ['dyadic','radix']:
+                        assert torch.equal(funcs[k](),ref),(k,m,n,sigma,p)
+                    assert torch.equal(funcs['logits']().isfinite(),ref>0)
+                    hd=(funcs['hf']().isfinite()!=(ref>0)).sum().item()
+                    sd=(funcs['sort']()!=ref).sum().item()
+                    cut=ref.masked_fill(ref==0,float('inf')).amin(1,keepdim=True)
+                    def bucket(v):return (p/v.double()).log2().floor().clamp_min(-1)
+                    pct=(bucket(x)==bucket(cut)).float().mean().item()*100
+                    result=measure(funcs)
+                    row=[m,n,sigma,p,round(pct,3),*result.values(),hd,sd]
+                    print(*row)
+                    writer.writerow(row)
+                    f.flush()
+if __name__=='__main__':
+    torch.cuda.synchronize()
+    with torch.cuda.stream(torch.cuda.Stream()):
+        bench(run)
