@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-import ctypes as c, os, pathlib, statistics, csv, random
+import ctypes as c, pathlib, statistics, csv, random
+import gc
 import torch
 P=c.c_void_p
 def check(rc):
@@ -57,7 +58,7 @@ def test(run):
                      torch.randint(1,8,z.shape,device='cuda').float().div_(n*4)])
         x[-16:]/=x[-16:].sum(1,keepdim=True)
         if n==7:x[0]=torch.tensor([0,.25,.125,.5,.125,0,0],device='cuda')
-        for p in [.01,.5,.75,.9,.95,.999,1.]:
+        for p in [.01,.5,.7,.75,.8,.9,.95,.999,1.]:
             expected=sort_filter(x,p,True)
             for mode in [True,False]:
                 y=run(x,p,mode)
@@ -65,63 +66,103 @@ def test(run):
                     raise AssertionError((mode,n,p,(y!=expected).sum(1).tolist()))
             rows+=len(x)
     print('Matched FP64 stable reference per kernel:',rows)
-if __name__=='__main__':
-    print(torch.__version__,torch.cuda.get_device_name())
-    torch.manual_seed(42)
-    run=compile_kernel()
-    test(run)
 
-def measure(funcs):
-    graphs={}
-    times={k:[] for k in funcs}
-    for k,f in funcs.items():
-        for _ in range(4): f()
-        g=torch.cuda.CUDAGraph()
-        g.capture_begin()
-        out=f()
-        g.capture_end()
-        graphs[k]=(g,out)
-        for _ in range(5):g.replay()
-    for _ in range(9):
-        for k in random.sample(list(graphs),len(graphs)):
-            a,b=[torch.cuda.Event(enable_timing=True) for _ in range(2)]
+
+SEEDS = (42, 43, 44)
+THRESHOLDS = (0.7, 0.8, 0.9, 0.95)
+ROUNDS = 5
+REPLAYS = 10
+TIMINGS = ('dyadic_us', 'radix_us', 'sort_us', 'hf_logits_us', 'dyadic_logits_us')
+
+
+def measure(funcs, rng):
+    graphs = {}
+    times = {k: [] for k in funcs}
+    for k, func in funcs.items():
+        for _ in range(4):
+            func()
+        graph = torch.cuda.CUDAGraph()
+        graph.capture_begin()
+        out = func()
+        graph.capture_end()
+        graphs[k] = (graph, out)
+        for _ in range(5):
+            graph.replay()
+    for _ in range(ROUNDS):
+        for k in rng.sample(list(graphs), len(graphs)):
+            a, b = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
             a.record()
-            for j in range(20):graphs[k][0].replay()
+            for _ in range(REPLAYS):
+                graphs[k][0].replay()
             b.record()
             b.synchronize()
-            times[k].append(a.elapsed_time(b)*50)
-    return {k:round(statistics.median(v),2) for k,v in times.items()}
+            times[k].append(a.elapsed_time(b) * 1000 / REPLAYS)
+    return [round(statistics.median(times[k]), 2) for k in TIMINGS]
+
+
+def evaluate(run, z, x, p, rng):
+    from transformers import TopPLogitsWarper
+    hf = TopPLogitsWarper(p)
+    funcs = {
+        'dyadic_us': lambda: run(x, p),
+        'radix_us': lambda: run(x, p, False),
+        'sort_us': lambda: sort_filter(x, p),
+        'hf_logits_us': lambda: hf(None, z),
+        'dyadic_logits_us': lambda: z.masked_fill(run(z.softmax(1), p) == 0, -torch.inf),
+    }
+    ref = sort_filter(x, p, True)
+    for k in ('dyadic_us', 'radix_us'):
+        if not torch.equal(funcs[k](), ref):
+            raise AssertionError((k, x.shape, p))
+    if not torch.equal(funcs['dyadic_logits_us']().isfinite(), ref > 0):
+        raise AssertionError(('logit mask', x.shape, p))
+    hd = (funcs['hf_logits_us']().isfinite() != (ref > 0)).sum().item()
+    sd = (funcs['sort_us']() != ref).sum().item()
+    cut = ref.masked_fill(ref == 0, float('inf')).amin(1, keepdim=True)
+
+    def bucket(v):
+        return (p / v.double()).log2().floor().clamp_min(-1)
+
+    pct = (bucket(x) == bucket(cut)).float().mean().item() * 100
+    return [round(pct, 4), *measure(funcs, rng), hd, sd]
+
 
 def bench(run):
-    from transformers import TopPLogitsWarper
-    random.seed(42)
-    with open('timings.csv','w',newline='') as f:
-        writer=csv.writer(f)
-        writer.writerow(['batch','vocab','sigma','p','boundary_pct','dyadic_us','radix_us','sort_us','hf_logits_us','dyadic_logits_us','hf_mask_diffs','sort_mask_diffs'])
-        for n in [32768,128256]:
-            for m in [1,32,256]:
-                for sigma,p in [(1,.9),(4,.9),(4,.95)]:
-                    z=torch.randn(m,n,device='cuda')*sigma
-                    x=z.softmax(1)
-                    hf=TopPLogitsWarper(p)
-                    funcs={'dyadic':lambda:run(x,p),'radix':lambda:run(x,p,False),
-                           'sort':lambda:sort_filter(x,p),'hf':lambda:hf(None,z),
-                           'logits':lambda:z.masked_fill(run(z.softmax(1),p)==0,-torch.inf)}
-                    ref=sort_filter(x,p,True)
-                    for k in ['dyadic','radix']:
-                        assert torch.equal(funcs[k](),ref),(k,m,n,sigma,p)
-                    assert torch.equal(funcs['logits']().isfinite(),ref>0)
-                    hd=(funcs['hf']().isfinite()!=(ref>0)).sum().item()
-                    sd=(funcs['sort']()!=ref).sum().item()
-                    cut=ref.masked_fill(ref==0,float('inf')).amin(1,keepdim=True)
-                    def bucket(v):return (p/v.double()).log2().floor().clamp_min(-1)
-                    pct=(bucket(x)==bucket(cut)).float().mean().item()*100
-                    result=measure(funcs)
-                    row=[m,n,sigma,p,round(pct,3),*result.values(),hd,sd]
-                    print(*row)
-                    writer.writerow(row)
-                    f.flush()
-if __name__=='__main__':
+    # Reuse the same logits across thresholds. Vary threshold order by seed.
+    header = ['seed', 'batch', 'vocab', 'sigma', 'p', 'boundary_pct',
+              *TIMINGS, 'hf_mask_diffs', 'sort_mask_diffs']
+    with open('sweep.csv', 'w', newline='') as f:
+        writer = csv.writer(f, lineterminator=chr(10))
+        writer.writerow(header)
+        for seed in SEEDS:
+            torch.manual_seed(seed)
+            rng = random.Random(seed)
+            for n in (128256, 32768):
+                for m in (512, 256, 32, 1):
+                    base = torch.randn(m, n, device='cuda')
+                    for sigma in (4, 1):
+                        z = base * sigma
+                        x = z.softmax(1)
+                        for p in rng.sample(THRESHOLDS, len(THRESHOLDS)):
+                            row = [seed, m, n, sigma, p, *evaluate(run, z, x, p, rng)]
+                            # Release old graph pools between configurations. On
+                            # WDDM, retaining them can cause paging at batch 512.
+                            gc.collect()
+                            torch.cuda.empty_cache()
+                            print('Peak MiB:', torch.cuda.max_memory_reserved() // 2**20,
+                                  'retained:', torch.cuda.memory_reserved() // 2**20)
+                            torch.cuda.reset_peak_memory_stats()
+                            writer.writerow(row)
+                            f.flush()
+                            print(*row, flush=True)
+
+
+if __name__ == '__main__':
+    import transformers
+    print(torch.__version__, transformers.__version__, torch.cuda.get_device_name())
+    torch.manual_seed(42)
+    run = compile_kernel()
+    test(run)
     torch.cuda.synchronize()
     with torch.cuda.stream(torch.cuda.Stream()):
         bench(run)
